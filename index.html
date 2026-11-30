@@ -446,7 +446,7 @@ route('/set/:id', ({ id }) => {
             </div>
           </details>
           <div class="setExportActions" role="group" aria-label="Exportação">
-            <button class="primary" id="exportBtn" type="button">Exportar PNG</button>
+            <button class="primary" id="exportBtn" type="button">Exportar</button>
           </div>
         </div>
       </div>
@@ -663,14 +663,7 @@ route('/exports/:id', ({ id }) => {
       <a class="btn" href="#/exports">← Exports</a>
       ${exported ? '<h1 id="exportTitle" style="flex:1;margin:0"></h1><button id="exportZoom" type="button" aria-pressed="false">Tamanho original</button><a class="btn" id="exportDownload">Baixar</a>' : ''}
     </div>
-    ${exported ? `<div class="row exportControls" id="exportControls" hidden>
-      <label class="exportWrap" title="Quantos cards cabem numa linha da tier antes de quebrar">Cards por linha
-        <input id="exportWrap" type="range" min="1" step="1"><output id="exportWrapValue"></output></label>
-      <label class="exportWrap">Proporção <select id="exportRatio">
-        <option value="">Livre</option><option>1:1</option><option>16:9</option><option>9:16</option>
-        <option>4:3</option><option>3:4</option><option>4:5</option></select></label>
-    </div>
-    <div class="exportPreview"><img id="exportImage"></div>` : '<p>Export não encontrado.</p>'}`;
+    ${exported ? EXPORT_CONTROLS_HTML + '<div class="exportPreview"><img id="exportImage"></div>' : '<p>Export não encontrado.</p>'}`;
   if (!exported) return;
   document.getElementById('exportTitle').textContent = exported.name;
   const img = document.getElementById('exportImage');
@@ -680,57 +673,65 @@ route('/exports/:id', ({ id }) => {
   // Exports made after the editable layout was added keep their tiers, so the PNG can be redrawn here.
   ExportImages.get(id + ':data').then(async data => {
     if (!data || !img.isConnected) return;
-    const images = await loadTierlistImages(data);
-    const counts = data.tiers.map(tier => tier.cards.length);
-    const wrap = document.getElementById('exportWrap');
-    const wrapValue = document.getElementById('exportWrapValue');
-    const ratio = document.getElementById('exportRatio');
-    wrap.max = Math.max(1, ...counts);
-    wrap.value = wrapValue.value = Math.min(exported.perRow ?? 12, wrap.max);
-    ratio.value = exported.ratio || '';
-    document.getElementById('exportControls').hidden = false;
-    const box = img.parentElement;
-    let version = 0, shownUrl = '', frame = 0;
-    const draw = () => drawTierlist(data, images, +wrap.value, parseRatio(ratio.value));
-    // While dragging, show the canvas itself: encoding a PNG on every step is what lags.
-    const preview = () => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        const cv = draw();
-        cv.setAttribute('aria-label', exported.name);
-        box.replaceChildren(cv);
-      });
-    };
-    const redraw = async persist => {
-      cancelAnimationFrame(frame);
-      const current = ++version;
-      const cv = draw();
-      const blob = await new Promise(resolve => cv.toBlob(resolve, 'image/png'));
-      if (current !== version) return;
-      if (shownUrl) URL.revokeObjectURL(shownUrl);
-      img.src = download.href = shownUrl = URL.createObjectURL(blob);
-      await img.decode().catch(() => {});
-      if (current !== version) return;
-      box.replaceChildren(img);
-      if (!persist) return;
+    wireExportControls(data, await loadTierlistImages(data), exported, img, async ({ blob, url, perRow, ratio }) => {
+      download.href = url;
       await ExportImages.put(id, blob);
       const all = DB.exports();
       const entry = all.find(e => e.id === id);
-      if (entry) { Object.assign(entry, { perRow: +wrap.value, ratio: ratio.value }); delete entry.png; DB.saveExports(all); }
-    };
-    wrap.oninput = () => { wrapValue.value = wrap.value; preview(); };
-    wrap.onchange = () => redraw(true);
-    ratio.onchange = () => {
-      if (ratio.value) wrap.value = wrapValue.value = bestPerRow(counts, parseRatio(ratio.value));
-      redraw(true);
-    };
+      if (entry) { Object.assign(entry, { perRow, ratio }); delete entry.png; DB.saveExports(all); }
+    });
   });
   download.download = exported.name + '.png';
-  const zoom = document.getElementById('exportZoom');
-  zoom.onclick = () => {
-    const actualSize = document.querySelector('.exportPreview').classList.toggle('actualSize');
-    zoom.setAttribute('aria-pressed', actualSize);
-  };
+  wireZoom();
+});
+
+// Preview before exporting: nothing is saved until "Exportar PNG".
+route('/set/:id/export', ({ id }) => {
+  const set = DB.getSet(id);
+  if (!set) { view.innerHTML = `<p>Set não encontrado. <a href="#/sets">voltar</a></p>`; return; }
+  view.innerHTML = `
+    <div class="row">
+      <a class="btn" href="#/set/${encodeURIComponent(set.id)}">← Voltar ao set</a>
+      <h1 id="exportTitle" style="flex:1;margin:0"></h1>
+      <button id="exportZoom" type="button" aria-pressed="false">Tamanho original</button>
+      <button class="primary" id="saveExport" type="button" disabled>Exportar PNG</button>
+    </div>
+    ${EXPORT_CONTROLS_HTML}
+    <div class="exportPreview"><p id="exportLoading">Gerando prévia…</p><img id="exportImage" hidden></div>`;
+  document.getElementById('exportTitle').textContent = set.name;
+  const img = document.getElementById('exportImage');
+  img.alt = set.name;
+  wireZoom();
+  tierlistData(set).then(async data => {
+    if (!img.isConnected) return;
+    const images = await loadTierlistImages(data);
+    const settings = { perRow: set.exportPerRow ?? 12, ratio: set.exportRatio ?? '' };
+    const controls = wireExportControls(data, images, settings, img, ({ perRow, ratio }) => {
+      const fresh = DB.getSet(set.id);
+      if (fresh) DB.upsertSet({ ...fresh, exportPerRow: perRow, exportRatio: ratio });
+    });
+    img.hidden = false;
+    const save = document.getElementById('saveExport');
+    save.disabled = false;
+    save.onclick = async () => {
+      save.disabled = true;
+      const { perRow, ratio } = controls.settings();
+      const exp = { id: uid(), setId: set.id, name: set.name + ' tierlist', createdAt: Date.now(), perRow, ratio };
+      try {
+        const cv = drawTierlist(data, images, perRow, parseRatio(ratio));
+        await ExportImages.put(exp.id, await new Promise(resolve => cv.toBlob(resolve, 'image/png')));
+        await ExportImages.put(exp.id + ':data', data);
+        const all = DB.exports(); all.unshift(exp); DB.saveExports(all);
+      } catch (error) {
+        ExportImages.del(exp.id).catch(() => {});
+        ExportImages.del(exp.id + ':data').catch(() => {});
+        alert('Não foi possível salvar o export: ' + error.message);
+        save.disabled = false;
+        return;
+      }
+      location.hash = '#/exports/' + encodeURIComponent(exp.id);
+    };
+  });
 });
 
 // ---------- upload logic ----------
@@ -1257,13 +1258,51 @@ function imageBounds(img) {
 function detectFullScreenGrid(data, width, height, area) {
   // Locker layout proportions measured on the 1599 × 899 reference screenshot.
   const cols = 8, rows = 5;
-  const left = 809.5 / 1599, expectedTop = 244.5 / 899;
+  const expectedLeft = 809.5 / 1599, expectedTop = 244.5 / 899;
   const stepX = 85.15 / 1599, stepY = 115 / 899;
   const pixel = (x, y) => (Math.round(y * height) * width + Math.round(x * width)) * 4;
   function colorDistance(a, b) {
     const dr = data[a] - data[b], dg = data[a+1] - data[b+1], db = data[a+2] - data[b+2];
     return Math.hypot(dr, dg, db);
   }
+
+  // The panel can sit further left or right (seen ~48px left on some prints).
+  // A vertical gutter is background along its whole height, so compare each seam
+  // against itself at tile centers and tile edges. Search within 0.7 of a column.
+  // Gutters repeat every column, so a one-column shift also fits them; tile centers
+  // must also hold content, which rules out a column over the empty scrollbar area.
+  const searchX = Math.round(stepX * width * 0.7);
+  const gutterRadiusX = Math.max(1, Math.round(4 * width / 1599));
+  let bestLeftOffset = 0, bestLeftScore = Infinity;
+  for (let offset=-searchX; offset<=searchX; offset++) {
+    let score = 0;
+    for (let col=1; col<cols; col++) {
+      const seamX = Math.round((expectedLeft + col * stepX) * width) + offset;
+      for (let dx=-gutterRadiusX; dx<=gutterRadiusX; dx++) {
+        const x = (seamX + dx) / width;
+        for (let row=0; row<rows; row++) {
+          const y = expectedTop + row * stepY;
+          const center = pixel(x, y + stepY / 2);
+          score += Math.min(90, colorDistance(center, pixel(x, y)), colorDistance(center, pixel(x, y + stepY)));
+        }
+      }
+    }
+    for (let col=0; col<cols; col++) {
+      const tileX = Math.round((expectedLeft + (col + .5) * stepX) * width) + offset;
+      for (let dx=-gutterRadiusX; dx<=gutterRadiusX; dx++) {
+        const x = (tileX + dx) / width;
+        for (let row=0; row<rows; row++) {
+          const y = expectedTop + row * stepY;
+          score -= Math.min(90, colorDistance(pixel(x, y + stepY / 2), pixel(x - stepX / 2, y + stepY / 2)));
+        }
+      }
+    }
+    if (score < bestLeftScore || (score === bestLeftScore && Math.abs(offset) < Math.abs(bestLeftOffset))) {
+      bestLeftScore = score;
+      bestLeftOffset = offset;
+    }
+  }
+  const left = expectedLeft + bestLeftOffset / width;
 
   // A horizontal gutter should look like the neighboring vertical gutters.
   // Fit the shared row offset using all interior seams, within a quarter row.
@@ -1435,6 +1474,7 @@ function initEditor(set) {
   const moveCards = document.getElementById('moveCards');
   const destination = document.getElementById('moveDestination');
   const selectedCards = new Set();
+  let selectionAnchor = null;
   const templateDetails = document.getElementById('templateDetails');
   const templateName = document.getElementById('templateName');
   const templateError = document.getElementById('templateError');
@@ -1667,12 +1707,19 @@ function initEditor(set) {
     el.ondragleave = () => el.classList.remove('over');
     el.ondrop = e => {
       e.preventDefault(); el.classList.remove('over');
-      const id = e.dataTransfer.getData('text/plain');
-      const c = document.getElementById('cell-'+id);
-      if (!c) return;
-      const after = insertionTarget(el, c, e.clientX, e.clientY);
-      if (after == null) el.appendChild(c);
-      else el.insertBefore(c, after);
+      const cards = e.dataTransfer.getData('text/plain').split(',')
+        .map(id => document.getElementById('cell-'+id)).filter(Boolean);
+      if (!cards.length) return;
+      const after = insertionTarget(el, cards, e.clientX, e.clientY);
+      for (const c of cards) {
+        if (after == null) el.appendChild(c);
+        else el.insertBefore(c, after);
+      }
+      if (cards.length > 1 || selectedCards.has(cards[0])) {
+        for (const c of selectedCards) c.setAttribute('aria-pressed', 'false');
+        selectedCards.clear();
+        updateSelection();
+      }
       saveLayout();
     };
   }
@@ -1681,7 +1728,7 @@ function initEditor(set) {
   // closest cell on the SAME row (by y) whose horizontal center is to the
   // right of the cursor; null means "append at end".
   function insertionTarget(container, dragged, x, y) {
-    const cells = [...container.querySelectorAll('.cell')].filter(c => c !== dragged);
+    const cells = [...container.querySelectorAll('.cell')].filter(c => !dragged.includes(c));
     if (!cells.length) return null;
     // Pick the row (set of cells sharing a y band) nearest to the cursor.
     const rowH = cells[0].offsetHeight;
@@ -1705,14 +1752,31 @@ function initEditor(set) {
     showCard(d);
     d.setAttribute('aria-pressed', 'false');
     d.setAttribute('aria-label', 'Card ' + (Number(id.slice(1)) + 1));
-    d.onclick = () => {
-      const pressed = !selectedCards.delete(d);
-      if (pressed) selectedCards.add(d);
-      d.setAttribute('aria-pressed', pressed);
+    d.onclick = event => {
+      // Shift-click selects every card between the last clicked card and this one, in on-screen order.
+      if (event.shiftKey && selectionAnchor?.isConnected && selectionAnchor !== d) {
+        const cells = [...editor.querySelectorAll('.cell')];
+        const [from, to] = [cells.indexOf(selectionAnchor), cells.indexOf(d)].sort((a, b) => a - b);
+        for (const c of cells.slice(from, to + 1)) {
+          selectedCards.add(c);
+          c.setAttribute('aria-pressed', 'true');
+        }
+      } else {
+        const pressed = !selectedCards.delete(d);
+        if (pressed) selectedCards.add(d);
+        d.setAttribute('aria-pressed', pressed);
+        selectionAnchor = d;
+      }
       updateSelection();
     };
-    d.ondragstart = e => { e.dataTransfer.setData('text/plain', id); d.classList.add('drag'); };
-    d.ondragend = () => d.classList.remove('drag');
+    // Dragging a selected card carries the whole selection, in on-screen order.
+    let dragged = [];
+    d.ondragstart = e => {
+      dragged = selectedCards.has(d) ? [...editor.querySelectorAll('.cell[aria-pressed="true"]')] : [d];
+      e.dataTransfer.setData('text/plain', dragged.map(c => c.id.slice(5)).join(','));
+      for (const c of dragged) c.classList.add('drag');
+    };
+    d.ondragend = () => { for (const c of dragged) c.classList.remove('drag'); };
     return d;
   }
   function moveTier(id, dir) {
@@ -1754,34 +1818,7 @@ function initEditor(set) {
     view.querySelectorAll('.cell[id^="cell-"]').forEach(showCard);
   };
 
-  document.getElementById('exportBtn').onclick = async () => {
-    const upscale = set.upscale !== false;
-    const tiers = [];
-    for (const row of tiersEl.querySelectorAll('.tier')) {
-      const lbl = row.querySelector('.lbl');
-      const wrap = row.querySelector('.lblWrap');
-      const cards = [];
-      for (const cell of row.querySelectorAll('.cell')) {
-        const src = srcMap.get(cell.id.slice(5));
-        cards.push(upscale ? await enhanceCard(src) : src);
-      }
-      tiers.push({ l: lbl.textContent, c: (wrap && wrap.style.background) || lbl.style.background || lbl.style.backgroundColor, cards });
-    }
-    const data = { scale: upscale ? 2 : 1, tiers };
-    const exp = { id: uid(), setId: set.id, name: set.name + ' tierlist', createdAt: Date.now(), perRow: 12, ratio: '' };
-    try {
-      const cv = drawTierlist(data, await loadTierlistImages(data), exp.perRow, 0);
-      await ExportImages.put(exp.id, await new Promise(resolve => cv.toBlob(resolve, 'image/png')));
-      await ExportImages.put(exp.id + ':data', data);
-      const all = DB.exports(); all.unshift(exp); DB.saveExports(all);
-    } catch (error) {
-      ExportImages.del(exp.id).catch(() => {});
-      ExportImages.del(exp.id + ':data').catch(() => {});
-      alert('Não foi possível salvar o export: ' + error.message);
-      return;
-    }
-    location.hash = '#/exports/' + encodeURIComponent(exp.id);
-  };
+  document.getElementById('exportBtn').onclick = () => { location.hash = '#/set/' + set.id + '/export'; };
 
   document.getElementById('sheetBtn').onclick = async () => {
     // Contact sheet of every card in the set, laid out as a grid.
@@ -1851,6 +1888,84 @@ function tierlistSize(counts, perRow) {
     width: labelW + pad + maxCells * (cellW + pad) + pad,
     height: pad + lines.reduce((sum, n) => sum + n * (cellH + pad), 0),
   };
+}
+
+const EXPORT_CONTROLS_HTML = `<div class="row exportControls" id="exportControls" hidden>
+  <label class="exportWrap" title="Quantos cards cabem numa linha da tier antes de quebrar">Cards por linha
+    <input id="exportWrap" type="range" min="1" step="1"><output id="exportWrapValue"></output></label>
+  <label class="exportWrap">Proporção <select id="exportRatio">
+    <option value="">Livre</option><option>1:1</option><option>16:9</option><option>9:16</option>
+    <option>4:3</option><option>3:4</option><option>4:5</option></select></label>
+</div>`;
+
+function wireZoom() {
+  const zoom = document.getElementById('exportZoom');
+  zoom.onclick = () => {
+    const actualSize = document.querySelector('.exportPreview').classList.toggle('actualSize');
+    zoom.setAttribute('aria-pressed', actualSize);
+  };
+}
+
+// The tier list as saved in the set: tier labels and colors, cards in layout order.
+async function tierlistData(set) {
+  const upscale = set.upscale !== false;
+  const tiers = set.tiers || TIERS.map(t => ({ id: t.l, l: t.l, c: t.c }));
+  return {
+    scale: upscale ? 2 : 1,
+    tiers: await Promise.all(tiers.map(async tier => ({
+      l: tier.l,
+      c: tier.c,
+      cards: await Promise.all((set.layout?.[tier.id] || [])
+        .map(id => set.cards[+id.slice(1)]).filter(Boolean)
+        .map(src => upscale ? enhanceCard(src) : src)),
+    }))),
+  };
+}
+
+// Wires the cards-per-line slider and ratio select on the current page to redraw into `img`.
+// Dragging shows the canvas directly (encoding a PNG per step lags); each settled change
+// renders a PNG, shows it and calls onChange({ blob, url, perRow, ratio }).
+function wireExportControls(data, images, initial, img, onChange) {
+  const counts = data.tiers.map(tier => tier.cards.length);
+  const wrap = document.getElementById('exportWrap');
+  const wrapValue = document.getElementById('exportWrapValue');
+  const ratio = document.getElementById('exportRatio');
+  wrap.max = Math.max(1, ...counts);
+  wrap.value = wrapValue.value = Math.min(initial.perRow ?? 12, wrap.max);
+  ratio.value = initial.ratio || '';
+  document.getElementById('exportControls').hidden = false;
+  const box = img.parentElement;
+  let version = 0, shownUrl = '', frame = 0;
+  const settings = () => ({ perRow: +wrap.value, ratio: ratio.value });
+  const draw = () => drawTierlist(data, images, +wrap.value, parseRatio(ratio.value));
+  const preview = () => {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => {
+      const cv = draw();
+      cv.setAttribute('aria-label', img.alt);
+      box.replaceChildren(cv);
+    });
+  };
+  const redraw = async notify => {
+    cancelAnimationFrame(frame);
+    const current = ++version;
+    const blob = await new Promise(resolve => draw().toBlob(resolve, 'image/png'));
+    if (current !== version) return;
+    if (shownUrl) URL.revokeObjectURL(shownUrl);
+    img.src = shownUrl = URL.createObjectURL(blob);
+    await img.decode().catch(() => {});
+    if (current !== version) return;
+    box.replaceChildren(img);
+    if (notify) onChange({ blob, url: shownUrl, ...settings() });
+  };
+  wrap.oninput = () => { wrapValue.value = wrap.value; preview(); };
+  wrap.onchange = () => redraw(true);
+  ratio.onchange = () => {
+    if (ratio.value) wrap.value = wrapValue.value = bestPerRow(counts, parseRatio(ratio.value));
+    redraw(true);
+  };
+  if (!img.src) redraw(false);
+  return { settings };
 }
 
 // Cards per line whose tier list comes closest to the ratio before padding.
